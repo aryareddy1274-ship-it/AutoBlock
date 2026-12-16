@@ -1,0 +1,13 @@
+bin/
+obj/
+.vs/
+.vscode/
+*.user
+*.suo
+*.dll
+*.pdb
+*.dwg
+*.dxf
+*.bak
+*.dwl
+*.dwl2
