@@ -1,117 +1,501 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
+
 using Autodesk.AutoCAD.Runtime;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.EditorInput;
 using Autodesk.AutoCAD.Geometry;
 
+using AcadException = Autodesk.AutoCAD.Runtime.Exception;
+
 namespace AutoBlock
 {
     public class Commands
     {
-        // Drawing-unit tolerance for comparing coordinates and lengths.
-        private const double Tolerance = 0.001;
+        private const double Tol = 0.001;
+        private const int Samples = 32;
 
-        private sealed class LineData
+        // Spatial grid size. This affects search speed,
+        // not the final coordinate tolerance.
+        private const double CellSize = 1.0;
+
+        private sealed class Shape
         {
-            public ObjectId Id { get; init; }
-            public Point3d Start { get; init; }
-            public Point3d End { get; init; }
+            public ObjectId Id;
+            public Entity Entity = null!;
+            public string Type = "";
+            public List<Point3d> Points = new();
+            public List<Point3d> Anchors = new();
+            public double Length;
+            public bool Closed;
+        }
 
-            public double Length => Start.DistanceTo(End);
+        private sealed class Feature
+        {
+            public Shape Shape = null!;
+            public Point3d Point;
+            public int Index;
         }
 
         private sealed class Match
         {
-            public HashSet<ObjectId> Ids { get; init; } = new();
-            public Point3d InsertionPoint { get; init; }
-            public double Rotation { get; init; }
+            public HashSet<ObjectId> Ids = new();
+            public Point3d Position;
+            public double Rotation;
+            public bool Mirrored;
+        }
+
+        private static bool Near(double a, double b)
+        {
+            return Math.Abs(a - b) <= Tol;
         }
 
         private static bool SamePoint(Point3d a, Point3d b)
         {
-            return a.DistanceTo(b) <= Tolerance;
+            return a.DistanceTo(b) <= Tol;
         }
 
-        private static double Angle(Point3d start, Point3d end)
+        private static double Normalize(double angle)
+        {
+            double full = 2.0 * Math.PI;
+            angle %= full;
+            return angle < 0 ? angle + full : angle;
+        }
+
+        private static double Angle(Point3d a, Point3d b)
         {
             return Math.Atan2(
-                end.Y - start.Y,
-                end.X - start.X);
+                b.Y - a.Y,
+                b.X - a.X);
         }
 
-        private static double NormalizeAngle(double angle)
+        private static double DistanceXY(Point3d a, Point3d b)
         {
-            double fullCircle = 2.0 * Math.PI;
-
-            angle %= fullCircle;
-
-            if (angle < 0)
-                angle += fullCircle;
-
-            return angle;
+            double dx = a.X - b.X;
+            double dy = a.Y - b.Y;
+            return Math.Sqrt(dx * dx + dy * dy);
         }
 
-        private static Point3d TransformPoint(
-            Point3d point,
-            Point3d referenceBase,
-            Point3d insertionPoint,
-            double rotation)
+        private static Point3d Transform(
+            Point3d p,
+            Point3d origin,
+            Point3d target,
+            double rotation,
+            bool mirror)
         {
-            double dx = point.X - referenceBase.X;
-            double dy = point.Y - referenceBase.Y;
-            double dz = point.Z - referenceBase.Z;
+            double x = p.X - origin.X;
+            double y = p.Y - origin.Y;
+            double z = p.Z - origin.Z;
 
-            double cos = Math.Cos(rotation);
-            double sin = Math.Sin(rotation);
+            if (mirror)
+                y = -y;
+
+            double c = Math.Cos(rotation);
+            double s = Math.Sin(rotation);
 
             return new Point3d(
-                insertionPoint.X + dx * cos - dy * sin,
-                insertionPoint.Y + dx * sin + dy * cos,
-                insertionPoint.Z + dz);
+                target.X + x * c - y * s,
+                target.Y + x * s + y * c,
+                target.Z + z);
         }
 
-        private static bool SameLine(
-            LineData reference,
-            LineData candidate,
-            Point3d referenceBase,
-            Point3d insertionPoint,
-            double rotation)
+        private static bool IsSupported(Entity entity)
         {
-            if (Math.Abs(reference.Length - candidate.Length)
-                > Tolerance)
+            return entity is Line ||
+                   entity is Arc ||
+                   entity is Circle ||
+                   entity is Ellipse ||
+                   entity is Polyline ||
+                   entity is Polyline2d ||
+                   entity is Polyline3d ||
+                   entity is Spline ||
+                   entity is DBPoint;
+        }
+
+        private static bool IsClosed(Entity entity)
+        {
+            return entity switch
             {
-                return false;
+                Circle => true,
+                Ellipse e => e.Closed,
+                Polyline p => p.Closed,
+                Polyline2d p => p.Closed,
+                Polyline3d p => p.Closed,
+                Spline s => s.Closed,
+                _ => false
+            };
+        }
+
+        private static Shape? ReadShape(Entity entity)
+        {
+            if (!IsSupported(entity))
+                return null;
+
+            if (entity is DBPoint dbPoint)
+            {
+                return new Shape
+                {
+                    Id = entity.ObjectId,
+                    Entity = entity,
+                    Type = nameof(DBPoint),
+                    Length = 0,
+                    Closed = false,
+                    Points = new List<Point3d>
+                    {
+                        dbPoint.Position
+                    },
+                    Anchors = new List<Point3d>
+                    {
+                        dbPoint.Position
+                    }
+                };
             }
 
-            Point3d start = TransformPoint(
-                reference.Start,
-                referenceBase,
-                insertionPoint,
-                rotation);
+            if (entity is not Curve curve)
+                return null;
 
-            Point3d end = TransformPoint(
-                reference.End,
-                referenceBase,
-                insertionPoint,
-                rotation);
+            Shape shape = new()
+            {
+                Id = entity.ObjectId,
+                Entity = entity,
+                Type = entity.GetType().Name,
+                Closed = IsClosed(entity)
+            };
 
-            return
-                (SamePoint(start, candidate.Start) &&
-                 SamePoint(end, candidate.End))
-                ||
-                (SamePoint(start, candidate.End) &&
-                 SamePoint(end, candidate.Start));
+            try
+            {
+                double totalLength =
+                    curve.GetDistanceAtParameter(curve.EndParam);
+
+                shape.Length = Math.Abs(totalLength);
+
+                if (shape.Length <= Tol)
+                    return null;
+
+                int count = shape.Closed
+                    ? Samples
+                    : Samples + 1;
+
+                for (int i = 0; i < count; i++)
+                {
+                    double distance =
+                        shape.Length * i / Samples;
+
+                    Point3d point;
+
+                    if (i == 0)
+                    {
+                        point = curve.StartPoint;
+                    }
+                    else if (!shape.Closed && i == Samples)
+                    {
+                        point = curve.EndPoint;
+                    }
+                    else
+                    {
+                        point = curve.GetPointAtDist(distance);
+                    }
+
+                    shape.Points.Add(point);
+                }
+
+                // Use meaningful geometric features as anchors.
+                // Verification still uses all sampled points.
+                switch (entity)
+                {
+                    case Line line:
+                        shape.Anchors.Add(line.StartPoint);
+                        shape.Anchors.Add(line.EndPoint);
+                        break;
+
+                    case Circle circle:
+                        shape.Anchors.Add(circle.Center);
+                        break;
+
+                    case Arc arc:
+                        shape.Anchors.Add(arc.Center);
+                        shape.Anchors.Add(arc.StartPoint);
+                        shape.Anchors.Add(arc.EndPoint);
+                        break;
+
+                    case Polyline polyline:
+                        for (int i = 0;
+                             i < polyline.NumberOfVertices;
+                             i++)
+                        {
+                            shape.Anchors.Add(
+                                polyline.GetPoint3dAt(i));
+                        }
+                        break;
+
+                    default:
+                        shape.Anchors.Add(shape.Points[0]);
+                        shape.Anchors.Add(
+                            shape.Points[shape.Points.Count / 2]);
+
+                        if (!shape.Closed)
+                        {
+                            shape.Anchors.Add(
+                                shape.Points[shape.Points.Count - 1]);
+                        }
+                        break;
+                }
+
+                return shape;
+            }
+            catch (AcadException)
+            {
+                return null;
+            }
         }
 
-        private static string GroupKey(IEnumerable<ObjectId> ids)
+        private static bool Compatible(
+            Shape reference,
+            Shape candidate)
+        {
+            return reference.Type == candidate.Type &&
+                   reference.Closed == candidate.Closed &&
+                   Near(reference.Length, candidate.Length) &&
+                   reference.Points.Count == candidate.Points.Count;
+        }
+
+        private static bool CompareShape(
+            Shape reference,
+            Shape candidate,
+            Point3d origin,
+            Point3d target,
+            double rotation,
+            bool mirror)
+        {
+            if (!Compatible(reference, candidate))
+                return false;
+
+            int n = reference.Points.Count;
+
+            // DBPoint comparison.
+            if (reference.Type == nameof(DBPoint))
+            {
+                return SamePoint(
+                    Transform(
+                        reference.Points[0],
+                        origin,
+                        target,
+                        rotation,
+                        mirror),
+                    candidate.Points[0]);
+            }
+
+            int shifts = reference.Closed ? n : 1;
+
+            for (int direction = 0; direction < 2; direction++)
+            {
+                for (int shift = 0; shift < shifts; shift++)
+                {
+                    bool equal = true;
+
+                    for (int i = 0; i < n; i++)
+                    {
+                        int j;
+
+                        if (reference.Closed)
+                        {
+                            j = direction == 0
+                                ? (i + shift) % n
+                                : (shift - i + n * 2) % n;
+                        }
+                        else
+                        {
+                            j = direction == 0
+                                ? i
+                                : n - 1 - i;
+                        }
+
+                        Point3d transformed = Transform(
+                            reference.Points[i],
+                            origin,
+                            target,
+                            rotation,
+                            mirror);
+
+                        if (!SamePoint(
+                            transformed,
+                            candidate.Points[j]))
+                        {
+                            equal = false;
+                            break;
+                        }
+                    }
+
+                    if (equal)
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static long Cell(double coordinate)
+        {
+            return (long)Math.Floor(coordinate / CellSize);
+        }
+
+        private static string SpatialKey(
+            string type,
+            Point3d point)
+        {
+            return $"{type}|{Cell(point.X)}|{Cell(point.Y)}|{Cell(point.Z)}";
+        }
+
+        private static Dictionary<string, List<Shape>>
+            BuildSpatialIndex(List<Shape> shapes)
+        {
+            Dictionary<string, List<Shape>> index = new();
+
+            foreach (Shape shape in shapes)
+            {
+                // Include sampled points to support closed curves
+                // whose start parameters differ.
+                foreach (Point3d point in shape.Points)
+                {
+                    string key = SpatialKey(shape.Type, point);
+
+                    if (!index.TryGetValue(key, out var list))
+                    {
+                        list = new List<Shape>();
+                        index[key] = list;
+                    }
+
+                    list.Add(shape);
+                }
+
+                foreach (Point3d point in shape.Anchors)
+                {
+                    string key = SpatialKey(shape.Type, point);
+
+                    if (!index.TryGetValue(key, out var list))
+                    {
+                        list = new List<Shape>();
+                        index[key] = list;
+                    }
+
+                    list.Add(shape);
+                }
+            }
+
+            return index;
+        }
+
+        private static List<Shape> NearbyShapes(
+            Dictionary<string, List<Shape>> index,
+            string type,
+            Point3d point)
+        {
+            HashSet<ObjectId> seen = new();
+            List<Shape> result = new();
+
+            long cx = Cell(point.X);
+            long cy = Cell(point.Y);
+            long cz = Cell(point.Z);
+
+            for (long x = cx - 1; x <= cx + 1; x++)
+            {
+                for (long y = cy - 1; y <= cy + 1; y++)
+                {
+                    for (long z = cz - 1; z <= cz + 1; z++)
+                    {
+                        string key = $"{type}|{x}|{y}|{z}";
+
+                        if (!index.TryGetValue(key, out var group))
+                            continue;
+
+                        foreach (Shape shape in group)
+                        {
+                            if (seen.Add(shape.Id))
+                                result.Add(shape);
+                        }
+                    }
+                }
+            }
+
+            return result;
+        }
+
+        private static string GroupKey(
+            IEnumerable<ObjectId> ids)
         {
             return string.Join(
                 "|",
                 ids.Select(id => id.Handle.ToString())
                    .OrderBy(s => s));
+        }
+
+        private static bool FindCompleteMatch(
+            List<Shape> references,
+            Dictionary<string, List<Shape>> spatialIndex,
+            Point3d origin,
+            Point3d target,
+            double rotation,
+            bool mirror,
+            out HashSet<ObjectId> matchedIds)
+        {
+            HashSet<ObjectId> usedIds = new();
+            matchedIds = usedIds;
+
+            // Try the most constrained entities first.
+            List<Shape> ordered = references
+                .OrderByDescending(r => r.Length)
+                .ToList();
+
+            return MatchNext(0);
+
+            bool MatchNext(int index)
+            {
+                if (index == ordered.Count)
+                    return true;
+
+                Shape reference = ordered[index];
+
+                Point3d expected = Transform(
+                    reference.Points[0],
+                    origin,
+                    target,
+                    rotation,
+                    mirror);
+
+                List<Shape> nearby = NearbyShapes(
+                    spatialIndex,
+                    reference.Type,
+                    expected);
+
+                foreach (Shape candidate in nearby)
+                {
+                    if (usedIds.Contains(candidate.Id))
+                        continue;
+
+                    if (!CompareShape(
+                        reference,
+                        candidate,
+                        origin,
+                        target,
+                        rotation,
+                        mirror))
+                    {
+                        continue;
+                    }
+
+                    usedIds.Add(candidate.Id);
+
+                    if (MatchNext(index + 1))
+                        return true;
+
+                    usedIds.Remove(candidate.Id);
+                }
+
+                return false;
+            }
         }
 
         [CommandMethod("AUTOBLOCK")]
@@ -126,11 +510,9 @@ namespace AutoBlock
             Editor ed = doc.Editor;
             Database db = doc.Database;
 
-            // STEP 1: Select reference geometry.
             PromptSelectionOptions options = new();
-
             options.MessageForAdding =
-                "\nSelect reference valve LINE entities: ";
+                "\nSelect reference geometry: ";
 
             PromptSelectionResult selection =
                 ed.GetSelection(options);
@@ -144,325 +526,397 @@ namespace AutoBlock
             if (referenceIds.Length == 0)
                 return;
 
-            using (Transaction tr =
-                db.TransactionManager.StartTransaction())
+            Stopwatch timer = Stopwatch.StartNew();
+
+            using Transaction tr =
+                db.TransactionManager.StartTransaction();
+
+            BlockTable bt =
+                (BlockTable)tr.GetObject(
+                    db.BlockTableId,
+                    OpenMode.ForRead);
+
+            BlockTableRecord ms =
+                (BlockTableRecord)tr.GetObject(
+                    bt[BlockTableRecord.ModelSpace],
+                    OpenMode.ForRead);
+
+            List<Shape> references = new();
+
+            foreach (ObjectId id in referenceIds)
             {
-                List<LineData> referenceLines = new();
-
-                foreach (ObjectId id in referenceIds)
+                if (tr.GetObject(id, OpenMode.ForRead)
+                    is not Entity entity)
                 {
-                    if (tr.GetObject(id, OpenMode.ForRead)
-                        is not Line line)
-                    {
-                        ed.WriteMessage(
-                            "\nOnly LINE entities are supported.");
-                        return;
-                    }
-
-                    if (line.Length <= Tolerance)
-                    {
-                        ed.WriteMessage(
-                            "\nZero-length reference line detected.");
-                        return;
-                    }
-
-                    referenceLines.Add(new LineData
-                    {
-                        Id = id,
-                        Start = line.StartPoint,
-                        End = line.EndPoint
-                    });
+                    return;
                 }
 
-                // STEP 2: Read Model Space.
-                BlockTable bt =
-                    (BlockTable)tr.GetObject(
-                        db.BlockTableId,
-                        OpenMode.ForRead);
-
-                BlockTableRecord ms =
-                    (BlockTableRecord)tr.GetObject(
-                        bt[BlockTableRecord.ModelSpace],
-                        OpenMode.ForRead);
-
-                List<LineData> allLines = new();
-
-                foreach (ObjectId id in ms)
+                if (entity.OwnerId != ms.ObjectId)
                 {
-                    if (tr.GetObject(id, OpenMode.ForRead)
-                        is Line line)
+                    ed.WriteMessage(
+                        "\nSelect Model Space geometry only.");
+                    return;
+                }
+
+                Shape? shape = ReadShape(entity);
+
+                if (shape == null)
+                {
+                    ed.WriteMessage(
+                        $"\nUnsupported or unreadable: {entity.GetType().Name}");
+                    return;
+                }
+
+                references.Add(shape);
+            }
+
+            List<Shape> candidates = new();
+
+            foreach (ObjectId id in ms)
+            {
+                if (tr.GetObject(id, OpenMode.ForRead)
+                    is not Entity entity)
+                    continue;
+
+                Shape? shape = ReadShape(entity);
+
+                if (shape != null)
+                    candidates.Add(shape);
+            }
+
+            Dictionary<string, List<Shape>> spatialIndex =
+                BuildSpatialIndex(candidates);
+
+            // Build a lightweight type/length index.
+            Dictionary<string, List<Shape>> typeIndex =
+                candidates
+                    .GroupBy(s => s.Type)
+                    .ToDictionary(
+                        g => g.Key,
+                        g => g.ToList());
+
+            // Choose the rarest reference entity type as anchor.
+            Shape anchor = references
+                .OrderBy(r =>
+                    typeIndex.TryGetValue(r.Type, out var group)
+                        ? group.Count(c => Compatible(r, c))
+                        : int.MaxValue)
+                .First();
+
+            List<Shape> anchorCandidates =
+                typeIndex.TryGetValue(anchor.Type, out var possible)
+                    ? possible.Where(c => Compatible(anchor, c)).ToList()
+                    : new List<Shape>();
+
+            // Choose a second reference feature that is
+            // separated from the first anchor point.
+            Point3d origin = anchor.Anchors[0];
+
+            List<Feature> referenceFeatures = references
+                .SelectMany(r =>
+                    r.Anchors.Select((p, i) => new Feature
                     {
-                        allLines.Add(new LineData
+                        Shape = r,
+                        Point = p,
+                        Index = i
+                    }))
+                .ToList();
+
+            // Candidate matches shared by single-circle and general matching.
+            List<Match> matches = new();
+            HashSet<string> seenGroups = new();
+
+            // SPECIAL CASE: Exactly one CIRCLE selected.
+            if (references.Count == 1 &&
+                references[0].Entity is Circle referenceCircle)
+            {
+                // Use the circle center as the block insertion base point.
+                origin = referenceCircle.Center;
+
+                foreach (Shape candidate in candidates)
+                {
+                    if (candidate.Entity is not Circle circle)
+                        continue;
+
+                    if (Math.Abs(circle.Radius - referenceCircle.Radius) > Tol)
+                        continue;
+
+                    HashSet<ObjectId> ids = new()
+        {
+            candidate.Id
+        };
+
+                    string key = GroupKey(ids);
+
+                    if (seenGroups.Add(key))
+                    {
+                        matches.Add(new Match
                         {
-                            Id = id,
-                            Start = line.StartPoint,
-                            End = line.EndPoint
+                            Ids = ids,
+                            Position = circle.Center,
+                            Rotation = 0.0,
+                            Mirrored = false
                         });
                     }
                 }
+            }
+            else
+            {
+                // GENERAL CASE: Mixed geometry with rotation/mirroring.
+                Feature? secondFeature = referenceFeatures
+                    .Where(f => DistanceXY(origin, f.Point) > Tol)
+                    .OrderByDescending(f => DistanceXY(origin, f.Point))
+                    .FirstOrDefault();
 
-                if (referenceLines.Any(r =>
-                    !allLines.Any(a => a.Id == r.Id)))
+                if (secondFeature == null)
                 {
                     ed.WriteMessage(
-                        "\nSelect reference geometry from Model Space.");
+                        "\nCannot establish rotation from this selection.");
                     return;
                 }
 
-                LineData anchor = referenceLines[0];
+                double baseline = DistanceXY(
+                    origin,
+                    secondFeature.Point);
 
-                Point3d referenceBase = anchor.Start;
+                double referenceAngle = Angle(
+                    origin,
+                    secondFeature.Point);
 
-                double referenceAngle =
-                    Angle(anchor.Start, anchor.End);
-
-                // STEP 3: Find arbitrary-angle matches.
-                List<Match> matches = new();
-
-                HashSet<string> seen = new();
-
-                foreach (LineData candidateAnchor in allLines)
+                foreach (Shape candidateAnchor in anchorCandidates)
                 {
-                    if (Math.Abs(
-                        anchor.Length - candidateAnchor.Length)
-                        > Tolerance)
+                    foreach (Point3d candidateOrigin in candidateAnchor.Anchors)
                     {
-                        continue;
-                    }
-
-                    // A LINE can be stored in either direction.
-                    foreach (bool reverse in new[] { false, true })
-                    {
-                        Point3d candidateStart = reverse
-                            ? candidateAnchor.End
-                            : candidateAnchor.Start;
-
-                        Point3d candidateEnd = reverse
-                            ? candidateAnchor.Start
-                            : candidateAnchor.End;
-
-                        double rotation = NormalizeAngle(
-                            Angle(candidateStart, candidateEnd)
-                            - referenceAngle);
-
-                        HashSet<ObjectId> used = new();
-
-                        bool matched = true;
-
-                        foreach (LineData reference in referenceLines)
+                        if (!typeIndex.TryGetValue(
+                            secondFeature.Shape.Type,
+                            out var secondShapes))
                         {
-                            LineData? found =
-                                allLines.FirstOrDefault(candidate =>
-                                    !used.Contains(candidate.Id) &&
-                                    SameLine(
-                                        reference,
-                                        candidate,
-                                        referenceBase,
-                                        candidateStart,
-                                        rotation));
+                            continue;
+                        }
 
-                            if (found == null)
+                        foreach (Shape secondShape in secondShapes)
+                        {
+                            if (!Compatible(
+                                secondFeature.Shape,
+                                secondShape))
                             {
-                                matched = false;
-                                break;
+                                continue;
                             }
 
-                            used.Add(found.Id);
-                        }
-
-                        if (!matched)
-                            continue;
-
-                        string key = GroupKey(used);
-
-                        if (seen.Add(key))
-                        {
-                            matches.Add(new Match
+                            foreach (Point3d candidateSecond in secondShape.Anchors)
                             {
-                                Ids = used,
-                                InsertionPoint = candidateStart,
-                                Rotation = rotation
-                            });
+                                if (!Near(
+                                    DistanceXY(candidateOrigin, candidateSecond),
+                                    baseline))
+                                {
+                                    continue;
+                                }
+
+                                double candidateAngle = Angle(
+                                    candidateOrigin,
+                                    candidateSecond);
+
+                                foreach (bool mirror in new[] { false, true })
+                                {
+                                    double rotation = Normalize(
+                                        candidateAngle -
+                                        (mirror
+                                            ? -referenceAngle
+                                            : referenceAngle));
+
+                                    if (!FindCompleteMatch(
+                                        references,
+                                        spatialIndex,
+                                        origin,
+                                        candidateOrigin,
+                                        rotation,
+                                        mirror,
+                                        out HashSet<ObjectId> ids))
+                                    {
+                                        continue;
+                                    }
+
+                                    string key = GroupKey(ids);
+
+                                    if (seenGroups.Add(key))
+                                    {
+                                        matches.Add(new Match
+                                        {
+                                            Ids = ids,
+                                            Position = candidateOrigin,
+                                            Rotation = rotation,
+                                            Mirrored = mirror
+                                        });
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-
-                if (matches.Count == 0)
-                {
-                    ed.WriteMessage("\nNo matching valves found.");
-                    return;
-                }
-
-                // STEP 4: Reject overlapping matches.
-                // Prefer the reference instance, then other groups.
-                string referenceKey = GroupKey(referenceIds);
-
-                matches = matches
-                    .OrderByDescending(m =>
-                        GroupKey(m.Ids) == referenceKey)
-                    .ThenBy(m => GroupKey(m.Ids))
-                    .ToList();
-
-                HashSet<ObjectId> occupied = new();
-
-                List<Match> safeMatches = new();
-
-                foreach (Match match in matches)
-                {
-                    if (match.Ids.Any(occupied.Contains))
-                        continue;
-
-                    safeMatches.Add(match);
-
-                    foreach (ObjectId id in match.Ids)
-                        occupied.Add(id);
-                }
-
-                ed.WriteMessage(
-                    $"\nMatching instances: {safeMatches.Count}");
-
-                ed.WriteMessage(
-                    "\nSupported: arbitrary XY-plane rotations.");
-
-                ed.WriteMessage(
-                    "\nUnsupported: mirroring, scaling, arcs, polylines.");
-
-                // STEP 5: Ask for confirmation.
-                PromptKeywordOptions confirm =
-                    new PromptKeywordOptions(
-                        "\nConvert matching geometry to blocks?");
-
-                confirm.Keywords.Add("Yes");
-                confirm.Keywords.Add("No");
-                confirm.Keywords.Default = "No";
-                confirm.AllowNone = true;
-
-                PromptResult answer = ed.GetKeywords(confirm);
-
-                if (answer.Status != PromptStatus.OK ||
-                    answer.StringResult != "Yes")
-                {
-                    ed.WriteMessage("\nConversion cancelled.");
-                    return;
-                }
-
-                // STEP 6: Ask for block name.
-                PromptStringOptions nameOptions =
-                    new PromptStringOptions(
-                        "\nEnter block name: ");
-
-                nameOptions.AllowSpaces = true;
-
-                PromptResult nameResult =
-                    ed.GetString(nameOptions);
-
-                if (nameResult.Status != PromptStatus.OK)
-                    return;
-
-                string blockName =
-                    nameResult.StringResult.Trim();
-
-                if (string.IsNullOrWhiteSpace(blockName))
-                {
-                    ed.WriteMessage(
-                        "\nBlock name cannot be empty.");
-                    return;
-                }
-
-                try
-                {
-                    SymbolUtilityServices.ValidateSymbolName(
-                        blockName,
-                        false);
-                }
-                catch (Autodesk.AutoCAD.Runtime.Exception)
-                {
-                    ed.WriteMessage(
-                        "\nInvalid AutoCAD block name.");
-                    return;
-                }
-
-                if (bt.Has(blockName))
-                {
-                    ed.WriteMessage(
-                        $"\nBlock '{blockName}' already exists.");
-                    return;
-                }
-
-                // STEP 7: Create one block definition.
-                bt.UpgradeOpen();
-
-                BlockTableRecord definition = new()
-                {
-                    Name = blockName,
-                    Origin = Point3d.Origin
-                };
-
-                bt.Add(definition);
-                tr.AddNewlyCreatedDBObject(definition, true);
-
-                foreach (LineData reference in referenceLines)
-                {
-                    Line original =
-                        (Line)tr.GetObject(
-                            reference.Id,
-                            OpenMode.ForRead);
-
-                    Line clone = new Line(
-                        new Point3d(
-                            reference.Start.X - referenceBase.X,
-                            reference.Start.Y - referenceBase.Y,
-                            reference.Start.Z - referenceBase.Z),
-                        new Point3d(
-                            reference.End.X - referenceBase.X,
-                            reference.End.Y - referenceBase.Y,
-                            reference.End.Z - referenceBase.Z));
-
-                    clone.SetPropertiesFrom(original);
-
-                    definition.AppendEntity(clone);
-                    tr.AddNewlyCreatedDBObject(clone, true);
-                }
-
-                // STEP 8: Replace matching geometry.
-                ms.UpgradeOpen();
-
-                foreach (Match match in safeMatches)
-                {
-                    BlockReference blockRef = new(
-                        match.InsertionPoint,
-                        definition.ObjectId);
-
-                    blockRef.Rotation = match.Rotation;
-
-                    ms.AppendEntity(blockRef);
-
-                    tr.AddNewlyCreatedDBObject(
-                        blockRef,
-                        true);
-
-                    foreach (ObjectId id in match.Ids)
-                    {
-                        Entity entity =
-                            (Entity)tr.GetObject(
-                                id,
-                                OpenMode.ForWrite);
-
-                        entity.Erase();
-                    }
-                }
-
-                tr.Commit();
-
-                ed.WriteMessage(
-                    $"\nBlock created: {blockName}");
-
-                ed.WriteMessage(
-                    $"\nConverted instances: {safeMatches.Count}");
-
-                ed.WriteMessage(
-                    "\nAll instances use the same block definition.");
             }
+
+            // Prefer the original reference instance.
+            string referenceKey = GroupKey(referenceIds);
+
+            matches = matches
+                .OrderByDescending(
+                    m => GroupKey(m.Ids) == referenceKey)
+                .ThenBy(m => GroupKey(m.Ids))
+                .ToList();
+
+            HashSet<ObjectId> occupied = new();
+            List<Match> accepted = new();
+
+            foreach (Match match in matches)
+            {
+                if (match.Ids.Any(occupied.Contains))
+                    continue;
+
+                accepted.Add(match);
+
+                foreach (ObjectId id in match.Ids)
+                    occupied.Add(id);
+            }
+
+            timer.Stop();
+
+            ed.WriteMessage(
+                $"\nMatching instances found: {accepted.Count}");
+
+            ed.WriteMessage(
+                $"\nRecognition time: {timer.Elapsed.TotalSeconds:F2} seconds");
+
+            if (accepted.Count == 0)
+                return;
+
+            // Highlight matches for review.
+            ObjectId[] highlighted = accepted
+                .SelectMany(m => m.Ids)
+                .Distinct()
+                .ToArray();
+
+            ed.SetImpliedSelection(highlighted);
+
+            PromptKeywordOptions confirm =
+                new PromptKeywordOptions(
+                    "\nConvert detected matches to blocks?");
+
+            confirm.Keywords.Add("Yes");
+            confirm.Keywords.Add("No");
+            confirm.Keywords.Default = "No";
+            confirm.AllowNone = true;
+
+            PromptResult answer = ed.GetKeywords(confirm);
+
+            if (answer.Status != PromptStatus.OK ||
+                answer.StringResult != "Yes")
+            {
+                ed.WriteMessage("\nConversion cancelled.");
+                return;
+            }
+
+            PromptStringOptions nameOptions =
+                new PromptStringOptions("\nEnter block name: ");
+
+            nameOptions.AllowSpaces = true;
+
+            PromptResult nameResult =
+                ed.GetString(nameOptions);
+
+            if (nameResult.Status != PromptStatus.OK)
+                return;
+
+            string blockName =
+                nameResult.StringResult.Trim();
+
+            if (string.IsNullOrWhiteSpace(blockName))
+            {
+                ed.WriteMessage("\nBlock name cannot be empty.");
+                return;
+            }
+
+            try
+            {
+                SymbolUtilityServices.ValidateSymbolName(
+                    blockName,
+                    false);
+            }
+            catch (AcadException)
+            {
+                ed.WriteMessage("\nInvalid block name.");
+                return;
+            }
+
+            if (bt.Has(blockName))
+            {
+                ed.WriteMessage(
+                    "\nA block with this name already exists.");
+                return;
+            }
+
+            // Create one block definition.
+            bt.UpgradeOpen();
+
+            BlockTableRecord definition = new()
+            {
+                Name = blockName,
+                Origin = Point3d.Origin
+            };
+
+            bt.Add(definition);
+            tr.AddNewlyCreatedDBObject(definition, true);
+
+            Matrix3d displacement =
+                Matrix3d.Displacement(
+                    Point3d.Origin - origin);
+
+            foreach (Shape shape in references)
+            {
+                Entity clone = (Entity)shape.Entity.Clone();
+
+                clone.TransformBy(displacement);
+
+                definition.AppendEntity(clone);
+                tr.AddNewlyCreatedDBObject(clone, true);
+            }
+
+            ms.UpgradeOpen();
+
+            foreach (Match match in accepted)
+            {
+                BlockReference blockRef = new(
+                    match.Position,
+                    definition.ObjectId);
+
+                blockRef.Rotation = match.Rotation;
+
+                if (match.Mirrored)
+                {
+                    blockRef.ScaleFactors =
+                        new Scale3d(1, -1, 1);
+                }
+
+                ms.AppendEntity(blockRef);
+                tr.AddNewlyCreatedDBObject(blockRef, true);
+
+                foreach (ObjectId id in match.Ids)
+                {
+                    Entity entity =
+                        (Entity)tr.GetObject(
+                            id,
+                            OpenMode.ForWrite);
+
+                    entity.Erase();
+                }
+            }
+
+            tr.Commit();
+
+            ed.WriteMessage(
+                $"\nBlock created: {blockName}");
+
+            ed.WriteMessage(
+                $"\nConverted instances: {accepted.Count}");
         }
     }
 }
