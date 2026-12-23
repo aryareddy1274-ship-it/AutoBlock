@@ -15,6 +15,7 @@ namespace AutoBlock
 {
     public class Commands
     {
+
         private const double Tol = 0.001;
         private const int Samples = 32;
 
@@ -44,6 +45,7 @@ namespace AutoBlock
         {
             public HashSet<ObjectId> Ids = new();
             public Point3d Position;
+            public Point3d ReferenceOrigin;
             public double Rotation;
             public bool Mirrored;
         }
@@ -77,6 +79,28 @@ namespace AutoBlock
             double dx = a.X - b.X;
             double dy = a.Y - b.Y;
             return Math.Sqrt(dx * dx + dy * dy);
+        }
+
+        private static double RotationBetween(
+            Point3d referenceStart,
+            Point3d referenceEnd,
+            Point3d candidateStart,
+            Point3d candidateEnd,
+            bool mirror)
+        {
+            double dx = referenceEnd.X - referenceStart.X;
+            double dy = referenceEnd.Y - referenceStart.Y;
+
+            if (mirror)
+                dy = -dy;
+
+            double referenceAngle = Math.Atan2(dy, dx);
+
+            double candidateAngle = Math.Atan2(
+                candidateEnd.Y - candidateStart.Y,
+                candidateEnd.X - candidateStart.X);
+
+            return Normalize(candidateAngle - referenceAngle);
         }
 
         private static Point3d Transform(
@@ -262,6 +286,161 @@ namespace AutoBlock
                    reference.Points.Count == candidate.Points.Count;
         }
 
+        private static bool ComparePolyline(
+            Polyline reference,
+            Polyline candidate,
+            Point3d origin,
+            Point3d target,
+            double rotation,
+            bool mirror)
+        {
+            int n = reference.NumberOfVertices;
+
+            if (n != candidate.NumberOfVertices ||
+                reference.Closed != candidate.Closed)
+                return false;
+
+            if (n < 2)
+                return false;
+
+            int shifts = reference.Closed ? n : 1;
+
+            for (int reverse = 0; reverse < 2; reverse++)
+            {
+                for (int shift = 0; shift < shifts; shift++)
+                {
+                    bool matches = true;
+
+                    for (int i = 0; i < n; i++)
+                    {
+                        int j = reference.Closed
+                            ? (reverse == 0
+                                ? (i + shift) % n
+                                : (shift - i + n * 2) % n)
+                            : (reverse == 0 ? i : n - 1 - i);
+
+                        Point3d transformed = Transform(
+                            reference.GetPoint3dAt(i),
+                            origin,
+                            target,
+                            rotation,
+                            mirror);
+
+                        if (!SamePoint(
+                            transformed,
+                            candidate.GetPoint3dAt(j)))
+                        {
+                            matches = false;
+                            break;
+                        }
+
+                        // Compare curved-segment bulges.
+                        if (i < n - 1 || reference.Closed)
+                        {
+                            int refSegment = reverse == 0
+                                ? i
+                                : (i - 1 + n) % n;
+
+                            int candidateSegment = reverse == 0
+                                ? j
+                                : (j - 1 + n) % n;
+
+                            double expectedBulge =
+                                reference.GetBulgeAt(refSegment);
+
+                            // Reflection or reversed traversal flips bulge sign.
+                            if (mirror ^ (reverse == 1))
+                                expectedBulge = -expectedBulge;
+
+                            if (!Near(
+                                expectedBulge,
+                                candidate.GetBulgeAt(candidateSegment)))
+                            {
+                                matches = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (matches)
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool CompareComplexCurve(
+            Shape reference,
+            Shape candidate,
+            Point3d origin,
+            Point3d target,
+            double rotation,
+            bool mirror)
+        {
+            if (reference.Type != candidate.Type ||
+                reference.Closed != candidate.Closed)
+                return false;
+
+            if (!Near(reference.Length, candidate.Length))
+                return false;
+
+            if (reference.Points.Count != candidate.Points.Count)
+                return false;
+
+            int n = reference.Points.Count;
+
+            if (n < 2)
+                return false;
+
+            int shifts = reference.Closed ? n : 1;
+
+            for (int reverse = 0; reverse < 2; reverse++)
+            {
+                for (int shift = 0; shift < shifts; shift++)
+                {
+                    bool equal = true;
+
+                    for (int i = 0; i < n; i++)
+                    {
+                        int j;
+
+                        if (reference.Closed)
+                        {
+                            j = reverse == 0
+                                ? (i + shift) % n
+                                : (shift - i + n * 2) % n;
+                        }
+                        else
+                        {
+                            j = reverse == 0
+                                ? i
+                                : n - 1 - i;
+                        }
+
+                        Point3d transformed = Transform(
+                            reference.Points[i],
+                            origin,
+                            target,
+                            rotation,
+                            mirror);
+
+                        if (!SamePoint(
+                            transformed,
+                            candidate.Points[j]))
+                        {
+                            equal = false;
+                            break;
+                        }
+                    }
+
+                    if (equal)
+                        return true;
+                }
+            }
+
+            return false;
+        }
         private static bool CompareShape(
             Shape reference,
             Shape candidate,
@@ -270,6 +449,30 @@ namespace AutoBlock
             double rotation,
             bool mirror)
         {
+            if (reference.Entity is Polyline2d ||
+                reference.Entity is Polyline3d ||
+                reference.Entity is Spline ||
+                reference.Entity is Ellipse)
+            {
+                return CompareComplexCurve(
+                    reference,
+                    candidate,
+                    origin,
+                    target,
+                    rotation,
+                    mirror);
+            }
+            if (reference.Entity is Polyline refPolyline &&
+                candidate.Entity is Polyline candidatePolyline)
+            {
+                return ComparePolyline(
+                    refPolyline,
+                    candidatePolyline,
+                    origin,
+                    target,
+                    rotation,
+                    mirror);
+            }
             if (!Compatible(reference, candidate))
                 return false;
 
@@ -654,6 +857,7 @@ namespace AutoBlock
                         {
                             Ids = ids,
                             Position = circle.Center,
+                            ReferenceOrigin = referenceCircle.Center,
                             Rotation = 0.0,
                             Mirrored = false
                         });
@@ -662,73 +866,180 @@ namespace AutoBlock
             }
             else
             {
-                // GENERAL CASE: Mixed geometry with rotation/mirroring.
-                Feature? secondFeature = referenceFeatures
-                    .Where(f => DistanceXY(origin, f.Point) > Tol)
-                    .OrderByDescending(f => DistanceXY(origin, f.Point))
+                // GENERAL CASE: Generate rotations from actual geometric edges.
+
+                // Extract usable directed edges without modifying the drawing.
+                List<(Point3d Start, Point3d End)> GetEdges(Shape shape)
+                {
+                    List<(Point3d Start, Point3d End)> edges = new();
+
+                    switch (shape.Entity)
+                    {
+                        case Line line:
+                            edges.Add((line.StartPoint, line.EndPoint));
+                            break;
+
+                        case Polyline polyline:
+                            {
+                                int n = polyline.NumberOfVertices;
+                                int count = polyline.Closed ? n : n - 1;
+
+                                for (int i = 0; i < count; i++)
+                                {
+                                    int next = (i + 1) % n;
+
+                                    Point3d a = polyline.GetPoint3dAt(i);
+                                    Point3d b = polyline.GetPoint3dAt(next);
+
+                                    if (DistanceXY(a, b) > Tol)
+                                        edges.Add((a, b));
+                                }
+
+                                break;
+                            }
+
+                        case Arc arc:
+                            edges.Add((arc.StartPoint, arc.EndPoint));
+                            break;
+
+                        case Circle:
+                            // A circle alone has no unique direction.
+                            break;
+
+                        case DBPoint:
+                            // A point alone has no unique direction.
+                            break;
+
+                        default:
+                            {
+                                // Fallback for splines, ellipses and older polylines.
+                                // Use sampled points to estimate candidate orientation.
+                                if (shape.Points.Count >= 2)
+                                {
+                                    for (int i = 0; i < shape.Points.Count - 1; i++)
+                                    {
+                                        Point3d a = shape.Points[i];
+                                        Point3d b = shape.Points[i + 1];
+
+                                        if (DistanceXY(a, b) > Tol)
+                                            edges.Add((a, b));
+                                    }
+
+                                    if (shape.Closed)
+                                    {
+                                        Point3d a = shape.Points[^1];
+                                        Point3d b = shape.Points[0];
+
+                                        if (DistanceXY(a, b) > Tol)
+                                            edges.Add((a, b));
+                                    }
+                                }
+
+                                break;
+                            }
+                    }
+
+                    return edges;
+                }
+
+                // Choose a reference entity with usable edges.
+                // Prefer the entity having fewer compatible candidates.
+                Shape? edgeAnchor = references
+                    .Where(r => GetEdges(r).Count > 0)
+                    .OrderBy(r =>
+                        typeIndex.TryGetValue(r.Type, out var group)
+                            ? group.Count(c => Compatible(r, c))
+                            : int.MaxValue)
                     .FirstOrDefault();
 
-                if (secondFeature == null)
+                if (edgeAnchor == null)
                 {
                     ed.WriteMessage(
-                        "\nCannot establish rotation from this selection.");
+                        "\nNo directional geometry available for rotation matching.");
                     return;
                 }
 
-                double baseline = DistanceXY(
-                    origin,
-                    secondFeature.Point);
+                List<(Point3d Start, Point3d End)> referenceEdges =
+                    GetEdges(edgeAnchor);
 
-                double referenceAngle = Angle(
-                    origin,
-                    secondFeature.Point);
-
-                foreach (Shape candidateAnchor in anchorCandidates)
+                if (!typeIndex.TryGetValue(
+                    edgeAnchor.Type,
+                    out var compatibleShapes))
                 {
-                    foreach (Point3d candidateOrigin in candidateAnchor.Anchors)
+                    ed.WriteMessage("\nNo compatible candidate entities.");
+                    return;
+                }
+
+                List<Shape> edgeCandidates = compatibleShapes
+                    .Where(c => Compatible(edgeAnchor, c))
+                    .ToList();
+
+                // Track transformations already examined.
+                HashSet<string> testedTransforms = new();
+
+                foreach (var referenceEdge in referenceEdges)
+                {
+                    double referenceLength = DistanceXY(
+                        referenceEdge.Start,
+                        referenceEdge.End);
+
+                    if (referenceLength <= Tol)
+                        continue;
+
+                    foreach (Shape candidateShape in edgeCandidates)
                     {
-                        if (!typeIndex.TryGetValue(
-                            secondFeature.Shape.Type,
-                            out var secondShapes))
-                        {
-                            continue;
-                        }
+                        List<(Point3d Start, Point3d End)> candidateEdges =
+                            GetEdges(candidateShape);
 
-                        foreach (Shape secondShape in secondShapes)
+                        foreach (var candidateEdge in candidateEdges)
                         {
-                            if (!Compatible(
-                                secondFeature.Shape,
-                                secondShape))
-                            {
+                            double candidateLength = DistanceXY(
+                                candidateEdge.Start,
+                                candidateEdge.End);
+
+                            // Scaling is not permitted.
+                            if (Math.Abs(referenceLength - candidateLength) > Tol)
                                 continue;
-                            }
 
-                            foreach (Point3d candidateSecond in secondShape.Anchors)
+                            // Test both endpoint directions.
+                            foreach (bool reverse in new[] { false, true })
                             {
-                                if (!Near(
-                                    DistanceXY(candidateOrigin, candidateSecond),
-                                    baseline))
-                                {
-                                    continue;
-                                }
+                                Point3d candidateStart = reverse
+                                    ? candidateEdge.End
+                                    : candidateEdge.Start;
 
-                                double candidateAngle = Angle(
-                                    candidateOrigin,
-                                    candidateSecond);
+                                Point3d candidateEnd = reverse
+                                    ? candidateEdge.Start
+                                    : candidateEdge.End;
 
+                                // Test rotation and reflection.
                                 foreach (bool mirror in new[] { false, true })
                                 {
-                                    double rotation = Normalize(
-                                        candidateAngle -
-                                        (mirror
-                                            ? -referenceAngle
-                                            : referenceAngle));
+                                    double rotation = RotationBetween(
+                                        referenceEdge.Start,
+                                        referenceEdge.End,
+                                        candidateStart,
+                                        candidateEnd,
+                                        mirror);
 
+                                    // Quantized key avoids repeating effectively
+                                    // identical candidate transformations.
+                                    string transformKey =
+                                        $"{Math.Round(referenceEdge.Start.X / Tol)}|" +
+                                        $"{Math.Round(referenceEdge.Start.Y / Tol)}|" +
+                                        $"{Math.Round(candidateStart.X / Tol)}|" +
+                                        $"{Math.Round(candidateStart.Y / Tol)}|" +
+                                        $"{Math.Round(rotation, 8)}|{mirror}";
+
+                                    if (!testedTransforms.Add(transformKey))
+                                        continue;
+
+                                    // Verify the complete reference symbol.
                                     if (!FindCompleteMatch(
                                         references,
                                         spatialIndex,
-                                        origin,
-                                        candidateOrigin,
+                                        referenceEdge.Start,
+                                        candidateStart,
                                         rotation,
                                         mirror,
                                         out HashSet<ObjectId> ids))
@@ -743,7 +1054,8 @@ namespace AutoBlock
                                         matches.Add(new Match
                                         {
                                             Ids = ids,
-                                            Position = candidateOrigin,
+                                            Position = candidateStart,
+                                            ReferenceOrigin = referenceEdge.Start,
                                             Rotation = rotation,
                                             Mirrored = mirror
                                         });
@@ -753,8 +1065,33 @@ namespace AutoBlock
                         }
                     }
                 }
+
+                // The block definition must use the same reference origin
+                // as the accepted transformations.
+                // This is finalized below for the reference instance.
+                if (matches.Count > 0)
+                {
+                    // See Step 2 for the required origin handling.
+                }
             }
 
+            // Normalize all matches to one common block-definition origin.
+            Point3d commonOrigin = origin;
+
+            foreach (Match match in matches)
+            {
+                Point3d normalizedPosition = Transform(
+                    commonOrigin,
+                    match.ReferenceOrigin,
+                    match.Position,
+                    match.Rotation,
+                    match.Mirrored);
+
+                match.Position = normalizedPosition;
+                match.ReferenceOrigin = commonOrigin;
+            }
+
+            origin = commonOrigin;
             // Prefer the original reference instance.
             string referenceKey = GroupKey(referenceIds);
 
